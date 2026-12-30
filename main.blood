@@ -1,0 +1,287 @@
+namespace purple
+
+@derive(std.Json)
+struct User { id: i64, is_bot: bool, username: Option<str> }
+
+@derive(std.Json)
+struct Chat { id: i64, @std.Json(rename: "type") kind: str }
+
+@derive(std.Json)
+struct Message {
+    chat: Chat,
+    @std.Json(rename: "from") sender: Option<User>,
+    sender_chat: Option<Chat>,
+    text: Option<str>,
+    message_thread_id: Option<i64>,
+    is_topic_message: Option<bool>,
+    new_chat_members: Option<Vec<User>>,
+    left_chat_member: Option<User>,
+}
+
+@derive(std.Json)
+struct Update { update_id: i64, message: Option<Message> }
+
+@derive(std.Json)
+struct Updates { result: Vec<Update> }
+
+@derive(std.Json)
+struct ChatMember { status: str }
+
+@derive(std.Json)
+struct MemberReply { result: ChatMember }
+
+@derive(std.Json)
+struct MeReply { result: User }
+
+@derive(std.Json)
+struct Poll { offset: i64, timeout: u64 }
+
+@derive(std.Json)
+struct Outgoing {
+    chat_id: i64,
+    text: str,
+    parse_mode: str,
+    @std.Json(omit_empty) message_thread_id: Option<i64>,
+}
+
+@derive(std.Json)
+struct MemberQuery { chat_id: i64, user_id: i64 }
+
+@derive(std.Json)
+struct Member { chat: i64, user: i64, seen: i64, off: bool }
+
+@derive(std.Json)
+struct Store { members: Vec<Member> }
+
+// One running /all. Kept in a queue so /stop is handled between batches.
+struct Job { chat: i64, thread: Option<i64>, text: str, ids: Vec<i64>, next: u64, size: u64 }
+
+const DB: str = "purple_tag.json"
+const ACTIVE_SECONDS: i64 = 604800
+
+fn api(base: str, method: str, body: str) -> str needs { http.Client } fails { http.ClientError } {
+    let timeout = http.ClientTimeout { headers_ms: 40_000, total_ms: 50_000, idle_ms: 40_000 }
+    let req = http.ClientRequest.post("$base/$method")
+        .with_json_body(body)
+        .with_timeout(timeout)
+    http.Client.execute(req)?.filter_status_ok()?.text()?
+}
+
+fn emoji(n: u64) -> str {
+    let all = ["💜", "💚", "💙", "🧡", "💛", "🌸", "⭐", "🔥", "🍀", "🎈", "🦋", "🌈", "🍓", "🐼"]
+    all[n % all.len()].clone()
+}
+
+fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn batch_text(job: Job) -> str {
+    let out = escape(job.text)
+    out.push("\n")
+    let end = std.num.clamp<u64>(job.next + job.size, 0, job.ids.len())
+    for i in job.next..end {
+        let id = job.ids[i]
+        out.push("<a href=\"tg://user?id=$id\">${emoji(i)}</a> ")
+    }
+    out
+}
+
+fn touch(mut store: Store, chat: i64, user: i64, now: i64) -> u64 {
+    for i in 0..store.members.len() {
+        if store.members[i].chat == chat && store.members[i].user == user {
+            store.members[i].seen = now
+            return i
+        }
+    }
+    store.members.push(Member { chat: chat, user: user, seen: now, off: false })
+    store.members.len() - 1
+}
+
+fn remove(mut store: Store, chat: i64, user: i64) {
+    let kept: Vec<Member> = []
+    for m in store.members {
+        if m.chat != chat || m.user != user {
+            kept.push(Member { chat: m.chat, user: m.user, seen: m.seen, off: m.off })
+        }
+    }
+    store.members = move kept
+}
+
+fn targets(store: Store, chat: i64, since: i64) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for m in store.members {
+        if m.chat == chat && !m.off && m.seen >= since {
+            ids.push(m.user)
+        }
+    }
+    ids
+}
+
+fn job_of(jobs: Vec<Job>, chat: i64) -> Option<u64> {
+    for i in 0..jobs.len() {
+        if jobs[i].chat == chat { return .Some(i) }
+    }
+    .None
+}
+
+fn drop_job(mut jobs: Vec<Job>, chat: i64) {
+    let kept: Vec<Job> = []
+    loop {
+        let job = jobs.pop() catch { _ => break }
+        if job.chat != chat { kept.push(move job) }
+    }
+    jobs = move kept
+}
+
+fn say(base: str, chat: i64, thread: Option<i64>, text: str) needs { http.Client } fails { http.ClientError } {
+    let out = Outgoing { chat_id: chat, text: text.clone(), parse_mode: "HTML", message_thread_id: thread }
+    let _ = api(base, "sendMessage", std.json.encode(out))?
+}
+
+fn is_admin(base: str, msg: Message) -> bool needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    if msg.sender_chat is .Some(c) {
+        if c.id == msg.chat.id { return true }
+    }
+    let .Some(user) = msg.sender else { return false }
+    let query = MemberQuery { chat_id: msg.chat.id, user_id: user.id }
+    let reply = std.json.decode<MemberReply>(api(base, "getChatMember", std.json.encode(query))?)?
+    reply.result.status == "administrator" || reply.result.status == "creator"
+}
+
+fn handle(base: str, me: str, msg: Message, mut store: Store, mut jobs: Vec<Job>, now: i64)
+    needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    if msg.chat.kind != "group" && msg.chat.kind != "supergroup" { return }
+    let chat = msg.chat.id
+    if msg.new_chat_members is .Some(people) {
+        for p in people {
+            if !p.is_bot { let _ = touch(mut store, chat, p.id, now) }
+        }
+    }
+    if msg.left_chat_member is .Some(gone) {
+        remove(mut store, chat, gone.id)
+        return
+    }
+    let slot: Option<u64> = .None
+    if msg.sender is .Some(u) {
+        if !u.is_bot { slot = .Some(touch(mut store, chat, u.id, now)) }
+    }
+
+    let .Some(text) = msg.text else { return }
+    let words = text.split(" ")
+    let first = std.text.ascii_lower_str(words[0])
+    let cmd = first.clone()
+    if first == "@all" {
+        cmd = "/all"
+    } else if first.contains("@") {
+        let parts = first.split("@")
+        if parts[1] != me { return }
+        cmd = parts[0].clone()
+    }
+    let thread: Option<i64> = if msg.is_topic_message ?? false { msg.message_thread_id } else { .None }
+
+    if cmd == "/unreg" || cmd == "/reg" {
+        let .Some(i) = slot else { return }
+        store.members[i].off = cmd == "/unreg"
+        say(base, chat, thread, if cmd == "/unreg" { "You won't be tagged now." } else { "You're back on the list 💜" })?
+        return
+    }
+    if cmd != "/all" && cmd != "/tag" && cmd != "/tagone" && cmd != "/stop" { return }
+    if !is_admin(base, msg)? {
+        say(base, chat, thread, "Only admins can use this.")?
+        return
+    }
+    if cmd == "/stop" {
+        drop_job(mut jobs, chat)
+        say(base, chat, thread, "Stopped ✋")?
+        return
+    }
+    if job_of(jobs, chat) is .Some(_) {
+        say(base, chat, thread, "Already tagging. Use /stop first.")?
+        return
+    }
+    let rest: Vec<str> = []
+    for i in 1..words.len() { rest.push(words[i].clone()) }
+    let body = std.text.join(rest, " ")
+    if body.is_empty() { body = "📣 Hey!" }
+    let since = if cmd == "/tag" { now - ACTIVE_SECONDS } else { 0 }
+    let size: u64 = if cmd == "/tagone" { 1 } else { 5 }
+    jobs.push(Job { chat: chat, thread: thread, text: move body, ids: targets(store, chat, since), next: 0, size: size })
+}
+
+// Sends one batch for every running job and drops the finished ones.
+fn step(base: str, mut jobs: Vec<Job>) needs { http.Client, std.sys.Stdio } {
+    let kept: Vec<Job> = []
+    loop {
+        let job = jobs.pop() catch { _ => break }
+        if job.next >= job.ids.len() { continue }
+        try {
+            say(base, job.chat, job.thread, batch_text(job))?
+            job.next += job.size
+        } catch {
+            _ => std.sys.Stdio.eprintln("send failed, will retry")
+        }
+        if job.next < job.ids.len() { kept.push(move job) }
+    }
+    jobs = move kept
+}
+
+pub fn main() -> u8 fails { http.ClientError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { http.Client.Host } {
+        let .Some(token) = std.sys.Env.var("BOT_TOKEN") else {
+            std.sys.Stdio.eprintln("Set BOT_TOKEN first")
+            return 1
+        }
+        let base = "https://api.telegram.org/bot$token"
+        let me_reply = std.json.decode<MeReply>(api(base, "getMe", "{}")?)?
+        let me = std.text.ascii_lower_str(me_reply.result.username ?? "")
+        let store = Store { members: [] }
+        if std.sys.Fs.exists(DB)? {
+            store = std.json.decode<Store>(std.sys.Fs.read_text(DB)?)?
+        }
+        let jobs: Vec<Job> = []
+        let offset: i64 = 0
+        std.sys.Stdio.eprintln("Purple Tag is running")
+        loop {
+            if offset < 0 { break }  // update ids are never negative
+            // Short poll while tagging so batches go out about every 3 seconds.
+            let poll = Poll { offset: offset, timeout: if jobs.is_empty() { 30 } else { 3 } }
+            try {
+                let updates = std.json.decode<Updates>(api(base, "getUpdates", std.json.encode(poll))?)?
+                for u in updates.result {
+                    offset = u.update_id + 1
+                    if u.message is .Some(msg) {
+                        let now = std.sys.Clock.wall().ns / 1_000_000_000
+                        try {
+                            handle(base, me, msg, mut store, mut jobs, now)?
+                        } catch {
+                            _ => std.sys.Stdio.eprintln("could not handle a message")
+                        }
+                    }
+                }
+                if !updates.result.is_empty() {
+                    std.sys.write_text(DB, std.json.encode(store))?
+                }
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("poll failed, retrying")
+                    std.sys.Clock.sleep(std.time.seconds(5))
+                }
+            }
+            step(base, mut jobs)
+            if !jobs.is_empty() { std.sys.Clock.sleep(std.time.seconds(1)) }
+        }
+        0
+    }
+}
+
+test "tags are HTML mentions and the text is escaped" {
+    let job = Job { chat: 1, thread: .None, text: "a<b", ids: [7], next: 0, size: 5 }
+    assert batch_text(job) == "a&lt;b\n<a href=\"tg://user?id=7\">💜</a> "
+}
+
+test "a real Telegram update decodes, ignoring extra fields" {
+    let raw = r#"{"ok":true,"result":[{"update_id":5,"message":{"message_id":9,"date":1,"from":{"id":7,"is_bot":false,"first_name":"A"},"chat":{"id":-100,"type":"supergroup","title":"T"},"text":"/all hi"}}]}"#
+    let updates = std.json.decode<Updates>(raw)?
+    assert updates.result[0].update_id == 5
+}
